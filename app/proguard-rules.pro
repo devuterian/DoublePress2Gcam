@@ -1,0 +1,5 @@
+-dontobfuscate
+-dontoptimize
+-keep class org.oos16camredirect.BootstrapHook { *; }
+-keep class de.robv.android.xposed.** { *; }
+-dontwarn de.robv.android.xposed.**
