@@ -1,126 +1,76 @@
-# OOS16 GCam Redirect v2
+# OOS16 GCam Redirect
 
-Java-only LSPosed module for OxygenOS 16 / Android 16 that redirects the OnePlus double-power camera launch to a configured GCam variant.
+OOS16 GCam Redirect는 OnePlus에서 전원 버튼을 두 번 눌렀을 때 기본 카메라 대신 GCam을 띄워주는 Xposed / LSPosed 모듈입니다.
 
-This module does not unlock the device, bypass PIN/pattern/password, or grant system privileges to the target app. It only replaces the system camera launch Intent after OxygenOS has already decided to open the camera from a double power press.
+## 기능
 
-## Tested Environment
+- 전원 버튼 두 번 누르면 `com.oplus.camera` 대신 GCam이 열려요.
+- 잠금화면에서도 GCam의 secure camera Activity를 바로 띄워줘요.
+- 전원 버튼 한 번 누르기, 길게 누르기, 긴급 SOS 같은 건 건드리지 않아요.
+- GCam 렌즈 바꿀 때 잠금화면으로 튕기는 문제를 줄이려고 show-when-locked 처리도 살짝 보정해요.
+- 실패하면 그냥 원래 OnePlus 카메라가 뜨게 해놨어요. 폰 벽돌나면 안되니까요.
 
-- Device family: OnePlus devices running OxygenOS 16 / Android 16
-- Android: `16`, SDK `36`
-- Default camera: `com.oplus.camera`
-- Secure default camera handler: `com.oplus.camera/.Camera`
-- GCam variant package: `com.ss.android.ugc.aweme`
-- Secure Activity: `com.android.camera.SecureCameraActivity`
-- Normal Activity: `com.android.camera.CameraImageActivity`
+## 호환
 
-Do not scope the GCam package in LSPosed by default. On tested OxygenOS 16 builds, scoping `com.ss.android.ugc.aweme` can prevent the app from opening.
+(아시겠지만) 루팅을 해야됩니당.
+LSPosed가 깔려있어야됨요.
+OxygenOS 16 / Android 16 OnePlus 기기에서 테스트했습니다!!
 
-## Hook Strategy
+대상 기본값은 이렇습니다.
 
-1. SystemUI sets a short-lived camera launch marker from `onCameraLaunchDetected` and related methods.
-2. `ActivityStarter.execute()` is the primary redirect point in `system_server`.
-3. `ActivityStartController` and `ActivityTaskManagerService` are secondary Intent replacement hooks.
-4. `ContextImpl.startActivity*` is a guarded fallback only.
-5. Raw `KEYCODE_POWER` handling is intentionally excluded.
-6. While locked, recent secure GCam sessions allow known GCam camera Activity restarts to keep showing above keyguard.
+- 기본 카메라: `com.oplus.camera`
+- 대상 GCam 패키지: `com.ss.android.ugc.aweme`
+- secure Activity: `com.android.camera.SecureCameraActivity`
+- normal Activity: `com.android.camera.CameraImageActivity`
 
-Redirect happens only when all of these are true:
+GCam 패키지는 LSPosed scope에 넣지 않는 걸 추천합니다. 넣으면 오히려 GCam이 안 열릴 수 있어요.
 
-- action is exactly `android.media.action.STILL_IMAGE_CAMERA_SECURE` or `android.media.action.STILL_IMAGE_CAMERA`
-- package/component is exactly `com.oplus.camera`
-- launch source is `com.android.systemui` or inside the recent double-power camera marker window
-- target GCam package is installed
+## LSPosed scope
 
-On failure, the original `com.oplus.camera` launch is preserved.
+이것만 넣으세요.
 
-## Locked GCam Self-Heal
+- `system`
+- `android` 보이면 `android`
+- `com.android.systemui`
 
-Some AGC builds restart or switch to a normal camera Activity when changing lenses. During a recent lockscreen redirect session, this module watches `com.ss.android.ugc.aweme` Activity starts from `system_server` and rewrites non-secure target launches back to:
+`com.ss.android.ugc.aweme`는 기본적으로 넣지 마세요.
+
+## 패키지
+
+- Application ID: `org.oos16camredirect.module`
+- 앱 이름: `OOS16 GCam Redirect`
+
+## 빌드
+
+```sh
+./gradlew :app:assembleDebug
+./gradlew :app:assembleRelease
+```
+
+릴리즈 APK는 아래 경로에 생성됩니다.
 
 ```text
-com.google.android.apps.camera.legacy.app.activity.main.CameraActivity
+app/build/outputs/apk/release/app-release.apk
 ```
 
-The module no longer rewrites that restart back to `SecureCameraActivity`, because AGC can exit when its lens-switch restart is forced back into the secure alias. Instead, it lets the original GCam camera Activity launch proceed and forces `ActivityRecord.canShowWhenLocked()` / `containsShowWhenLockedWindow()` to true only for known GCam camera Activity classes during the recent secure-session window.
+단일 dex인지 확인하려면 이걸 쓰면 됩니다.
 
-This still does not hook the GCam process or scope the GCam package in LSPosed.
-
-## Build
-
-```bash
-./gradlew :app:assembleDebug
-bash scripts/verify-dex.sh app/build/outputs/apk/debug/app-debug.apk
+```sh
+bash scripts/verify-dex.sh app/build/outputs/apk/release/app-release.apk
 ```
 
-## Install And Activate
+## 비상정지
 
-```bash
-adb install -r app/build/outputs/apk/debug/app-debug.apk
-```
+뭔가 이상하면 이 파일을 만들고 재부팅하세요.
 
-1. Enable the module in LSPosed.
-2. Scope only:
-   - `system`
-   - `android` if shown in LSPosed
-   - `com.android.systemui`
-3. Do not scope `com.ss.android.ugc.aweme`.
-4. Reboot.
-
-## Diagnostics
-
-```bash
-bash scripts/diagnose.sh <ADB_SERIAL> com.ss.android.ugc.aweme
-bash scripts/logcat-double-power.sh <ADB_SERIAL> double-power-logcat.txt
-```
-
-Manual checks:
-
-```bash
-adb shell getprop ro.build.version.release
-adb shell getprop ro.build.version.sdk
-adb shell getprop ro.build.display.id
-adb shell settings list secure | grep -iE "camera|power|double"
-adb shell settings list system | grep -iE "camera|power|double"
-adb shell dumpsys window policy
-adb shell dumpsys input
-adb shell dumpsys activity activities
-adb shell cmd package query-activities --brief -a android.media.action.STILL_IMAGE_CAMERA_SECURE
-adb shell cmd package resolve-activity --brief -a android.media.action.STILL_IMAGE_CAMERA_SECURE -p com.ss.android.ugc.aweme
-adb logcat -c
-adb logcat -v threadtime | grep -iE "OOS16CamRedirect|PhoneWindowManager|GestureLauncher|ActivityTaskManager|ActivityStarter|STILL_IMAGE_CAMERA|com.oplus.camera|com.ss.android.ugc.aweme|Keyguard"
-```
-
-## Success Criteria
-
-- `OOS16CamRedirect: bootstrap loaded` appears for `system`/`android` and `com.android.systemui`
-- single power press does not launch GCam
-- double power press replaces `com.oplus.camera` with `com.ss.android.ugc.aweme/com.android.camera.SecureCameraActivity`
-- lens switching on the lockscreen logs `observed target camera launch` and `force canShowWhenLocked` without returning to keyguard
-- lockscreen shows secure camera UI without unlocking the device
-- failure keeps the original OnePlus camera launch
-
-## Safe Mode
-
-Disable redirect logic without uninstalling:
-
-```bash
+```sh
 adb shell su -c 'touch /data/local/tmp/oos16_gcam_redirect.disable'
 adb reboot
 ```
 
-Re-enable:
+다시 켜려면 지우면 됩니다.
 
-```bash
+```sh
 adb shell su -c 'rm /data/local/tmp/oos16_gcam_redirect.disable'
 adb reboot
 ```
-
-## Test Matrix
-
-- screen on + unlocked
-- screen on + locked
-- screen off + locked
-- single power press
-- long press power menu
-- emergency SOS gesture if enabled on the device
