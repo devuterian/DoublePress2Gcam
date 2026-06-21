@@ -6,6 +6,7 @@ import android.content.Context;
 import android.content.Intent;
 import android.content.pm.ActivityInfo;
 import android.content.pm.PackageManager;
+import android.content.pm.ResolveInfo;
 import android.os.SystemClock;
 
 import java.io.File;
@@ -17,11 +18,13 @@ import java.lang.reflect.Method;
 import java.lang.reflect.Modifier;
 import java.util.Arrays;
 import java.util.HashSet;
+import java.util.List;
 import java.util.Locale;
 import java.util.Set;
 
 import de.robv.android.xposed.IXposedHookLoadPackage;
 import de.robv.android.xposed.XC_MethodHook;
+import de.robv.android.xposed.XSharedPreferences;
 import de.robv.android.xposed.XposedBridge;
 import de.robv.android.xposed.XposedHelpers;
 import de.robv.android.xposed.callbacks.XC_LoadPackage;
@@ -29,40 +32,20 @@ import de.robv.android.xposed.callbacks.XC_LoadPackage;
 public final class BootstrapHook implements IXposedHookLoadPackage {
     private static final String TAG = "OOS16CamRedirect";
 
+    private static final String MODULE_PACKAGE = "org.oos16camredirect.module";
+
     private static final String SAFE_MODE_FILE = "/data/local/tmp/oos16_gcam_redirect.disable";
     private static final String MARKER_FILE = "/data/local/tmp/oos16_gcam_redirect.marker";
 
-    private static final String OPLUS_CAMERA_PACKAGE = "com.oplus.camera";
     private static final String OPLUS_CAMERA_ACTIVITY = "com.oplus.camera.Camera";
     private static final String SYSTEMUI_PACKAGE = "com.android.systemui";
-
-    private static final String TARGET_PACKAGE = "com.ss.android.ugc.aweme";
-    private static final String TARGET_SECURE_ACTIVITY = "com.android.camera.SecureCameraActivity";
-    private static final String TARGET_NORMAL_ACTIVITY = "com.android.camera.CameraImageActivity";
-    private static final String TARGET_LEGACY_SECURE_ACTIVITY =
-            "com.google.android.apps.camera.legacy.app.activity.SecureCameraActivity";
-    private static final String TARGET_LEGACY_MAIN_ACTIVITY =
-            "com.google.android.apps.camera.legacy.app.activity.main.CameraActivity";
 
     private static final String ACTION_SECURE = "android.media.action.STILL_IMAGE_CAMERA_SECURE";
     private static final String ACTION_NORMAL = "android.media.action.STILL_IMAGE_CAMERA";
 
     private static final long CAMERA_LAUNCH_WINDOW_MS = 3_000L;
     private static final long SECURE_SESSION_WINDOW_MS = 5 * 60_000L;
-
-    private static final String[] SYSTEM_SERVER_CLASSES = {
-            "com.android.server.wm.ActivityTaskManagerService",
-            "com.android.server.wm.ActivityStartController",
-            "com.android.server.wm.ActivityStarter",
-            "com.android.server.GestureLauncherService",
-            "com.android.server.policy.PhoneWindowManager",
-            "com.android.server.policy.PhoneWindowManagerExt",
-            "com.android.server.policy.OplusPhoneWindowManager",
-            "com.android.server.policy.StrategyVolumeKeyLaunchCamera",
-            "com.android.server.policy.StrategyLaunchCamera",
-            "com.android.server.policy.OplusKeyCombinationManager",
-            "com.android.server.policy.OplusModifierShortcutManager",
-    };
+    private static final long TARGET_RESOLVE_CACHE_MS = 10 * 60_000L;
 
     private static final String[] SYSTEMUI_CLASSES = {
             "com.android.systemui.keyguard.domain.interactor.FromDozingTransitionInteractor",
@@ -78,6 +61,15 @@ public final class BootstrapHook implements IXposedHookLoadPackage {
 
     private static volatile long lastCameraLaunchDetectedAt;
     private static volatile long lastSecureGCamSessionAt;
+    private static volatile String lastSecureTargetPackage;
+    private static volatile String lastSecureTargetActivity;
+    private static volatile TargetCamera cachedLockedTarget;
+    private static volatile TargetCamera cachedUnlockedTarget;
+    private static volatile long cachedLockedTargetAt;
+    private static volatile long cachedUnlockedTargetAt;
+    private static volatile long cachedConfigUpdatedAt;
+    private static volatile XSharedPreferences modulePreferences;
+    private static final Object targetResolveLock = new Object();
     private static final Set<String> hookedMethods = new HashSet<>();
 
     @Override
@@ -106,14 +98,12 @@ public final class BootstrapHook implements IXposedHookLoadPackage {
     }
 
     private static void installSystemUiHooks(ClassLoader classLoader) {
-        enumerateClasses(classLoader, SYSTEMUI_CLASSES);
         for (String className : SYSTEMUI_CLASSES) {
             hookCameraLaunchMarkers(classLoader, className);
         }
     }
 
     private static void installSystemServerHooks(ClassLoader classLoader) {
-        enumerateClasses(classLoader, SYSTEM_SERVER_CLASSES);
         hookActivityStarterExecute(classLoader);
         hookIntentLaunchMethods(classLoader, "com.android.server.wm.ActivityStartController");
         hookIntentLaunchMethods(classLoader, "com.android.server.wm.ActivityTaskManagerService");
@@ -337,16 +327,17 @@ public final class BootstrapHook implements IXposedHookLoadPackage {
                             + " intent=" + summarize(original));
                     return decision;
                 }
-                if (!isTargetAvailable(resolvedContext)) {
-                    log("skip redirect: target package missing reason=" + reason);
+                decision.locked = isKeyguardLocked(resolvedContext);
+                TargetCamera targetCamera = resolveTargetCamera(resolvedContext, decision.locked);
+                if (targetCamera == null) {
+                    log("skip redirect: no supported GCam target installed reason=" + reason);
                     return decision;
                 }
 
-                decision.locked = isKeyguardLocked(resolvedContext);
-                decision.targetIntent = buildTargetIntent(decision.locked);
+                decision.targetIntent = buildTargetIntent(targetCamera, decision.locked);
                 decision.shouldRedirect = true;
                 if (decision.locked) {
-                    markSecureGCamSession("initial redirect " + reason);
+                    markSecureGCamSession("initial redirect " + reason, targetCamera);
                 }
                 return decision;
             }
@@ -377,8 +368,8 @@ public final class BootstrapHook implements IXposedHookLoadPackage {
         ComponentName component = intent.getComponent();
         String componentPackage = component != null ? component.getPackageName() : null;
         String explicitPackage = intent.getPackage();
-        boolean oplusPackage = OPLUS_CAMERA_PACKAGE.equals(componentPackage)
-                || OPLUS_CAMERA_PACKAGE.equals(explicitPackage);
+        boolean oplusPackage = GCamTargetRegistry.OPLUS_CAMERA_PACKAGE.equals(componentPackage)
+                || GCamTargetRegistry.OPLUS_CAMERA_PACKAGE.equals(explicitPackage);
         if (!oplusPackage) {
             return false;
         }
@@ -397,10 +388,15 @@ public final class BootstrapHook implements IXposedHookLoadPackage {
         if (intent == null) {
             return false;
         }
+        String action = intent.getAction();
+        if (!ACTION_SECURE.equals(action) && !ACTION_NORMAL.equals(action)) {
+            return false;
+        }
         ComponentName component = intent.getComponent();
         String componentPackage = component != null ? component.getPackageName() : null;
         String explicitPackage = intent.getPackage();
-        return TARGET_PACKAGE.equals(componentPackage) || TARGET_PACKAGE.equals(explicitPackage);
+        return GCamTargetRegistry.isKnownTargetPackage(componentPackage)
+                || GCamTargetRegistry.isKnownTargetPackage(explicitPackage);
     }
 
     private static boolean shouldForceShowWhenLocked(Object activityRecord) {
@@ -409,14 +405,11 @@ public final class BootstrapHook implements IXposedHookLoadPackage {
         }
         String packageName = targetActivityPackageName(activityRecord);
         String className = targetActivityClassName(activityRecord);
-        return TARGET_PACKAGE.equals(packageName) && isAllowedTargetCameraActivity(className);
-    }
-
-    private static boolean isAllowedTargetCameraActivity(String className) {
-        return TARGET_SECURE_ACTIVITY.equals(className)
-                || TARGET_NORMAL_ACTIVITY.equals(className)
-                || TARGET_LEGACY_SECURE_ACTIVITY.equals(className)
-                || TARGET_LEGACY_MAIN_ACTIVITY.equals(className);
+        if (packageName == null || className == null) {
+            return false;
+        }
+        return packageName.equals(lastSecureTargetPackage)
+                && className.equals(lastSecureTargetActivity);
     }
 
     private static String targetActivityPackageName(Object activityRecord) {
@@ -499,9 +492,12 @@ public final class BootstrapHook implements IXposedHookLoadPackage {
         writeMarkerFile(MARKER_FILE, elapsedRealtime, "shared camera marker");
     }
 
-    private static void markSecureGCamSession(String source) {
+    private static void markSecureGCamSession(String source, TargetCamera targetCamera) {
         lastSecureGCamSessionAt = SystemClock.elapsedRealtime();
+        lastSecureTargetPackage = targetCamera.packageName;
+        lastSecureTargetActivity = targetCamera.activityName;
         log("secure GCam session marker set source=" + source
+                + " target=" + targetCamera.componentName()
                 + " windowMs=" + SECURE_SESSION_WINDOW_MS);
     }
 
@@ -511,20 +507,11 @@ public final class BootstrapHook implements IXposedHookLoadPackage {
     }
 
     private static void writeMarkerFile(String path, long elapsedRealtime, String label) {
-        FileOutputStream outputStream = null;
-        try {
-            outputStream = new FileOutputStream(path, false);
+        try (FileOutputStream outputStream = new FileOutputStream(path, false)) {
             outputStream.write(Long.toString(elapsedRealtime).getBytes(StandardCharsets.UTF_8));
             outputStream.flush();
         } catch (Throwable t) {
             log("failed to write " + label + ": " + t);
-        } finally {
-            if (outputStream != null) {
-                try {
-                    outputStream.close();
-                } catch (Throwable ignored) {
-                }
-            }
         }
     }
 
@@ -533,38 +520,29 @@ public final class BootstrapHook implements IXposedHookLoadPackage {
     }
 
     private static long readMarkerFile(String path, long fallback) {
-        FileInputStream inputStream = null;
         try {
             File markerFile = new File(path);
             if (!markerFile.exists()) {
                 return fallback;
             }
-            inputStream = new FileInputStream(markerFile);
-            byte[] buffer = new byte[32];
-            int read = inputStream.read(buffer);
-            if (read <= 0) {
-                return fallback;
+            try (FileInputStream inputStream = new FileInputStream(markerFile)) {
+                byte[] buffer = new byte[32];
+                int read = inputStream.read(buffer);
+                if (read <= 0) {
+                    return fallback;
+                }
+                String value = new String(buffer, 0, read, StandardCharsets.UTF_8).trim();
+                long sharedMarker = Long.parseLong(value);
+                return Math.max(fallback, sharedMarker);
             }
-            String value = new String(buffer, 0, read, StandardCharsets.UTF_8).trim();
-            long sharedMarker = Long.parseLong(value);
-            return Math.max(fallback, sharedMarker);
         } catch (Throwable t) {
             return fallback;
-        } finally {
-            if (inputStream != null) {
-                try {
-                    inputStream.close();
-                } catch (Throwable ignored) {
-                }
-            }
         }
     }
 
-    private static Intent buildTargetIntent(boolean locked) {
-        String action = locked ? ACTION_SECURE : ACTION_NORMAL;
-        String activity = locked ? TARGET_SECURE_ACTIVITY : TARGET_NORMAL_ACTIVITY;
-        Intent intent = new Intent(action);
-        intent.setComponent(new ComponentName(TARGET_PACKAGE, activity));
+    private static Intent buildTargetIntent(TargetCamera targetCamera, boolean locked) {
+        Intent intent = new Intent(targetCamera.action);
+        intent.setComponent(new ComponentName(targetCamera.packageName, targetCamera.activityName));
         intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK
                 | Intent.FLAG_ACTIVITY_SINGLE_TOP
                 | Intent.FLAG_ACTIVITY_NO_USER_ACTION);
@@ -574,16 +552,247 @@ public final class BootstrapHook implements IXposedHookLoadPackage {
         return intent;
     }
 
-    private static boolean isTargetAvailable(Context context) {
-        try {
-            context.getPackageManager().getPackageInfo(TARGET_PACKAGE, 0);
-            return true;
-        } catch (PackageManager.NameNotFoundException e) {
-            return false;
-        } catch (Throwable t) {
-            log("target availability check failed: " + t);
-            return false;
+    private static TargetCamera resolveTargetCamera(Context context, boolean locked) {
+        long now = SystemClock.elapsedRealtime();
+        long configUpdatedAt = readConfigUpdatedAt();
+        TargetCamera cachedTarget = locked ? cachedLockedTarget : cachedUnlockedTarget;
+        long cachedAt = locked ? cachedLockedTargetAt : cachedUnlockedTargetAt;
+        if (cachedTarget != null
+                && cachedConfigUpdatedAt == configUpdatedAt
+                && now - cachedAt <= TARGET_RESOLVE_CACHE_MS) {
+            if (cachedTarget == TargetCamera.MISSING) {
+                return null;
+            }
+            return cachedTarget;
         }
+
+        synchronized (targetResolveLock) {
+            cachedTarget = locked ? cachedLockedTarget : cachedUnlockedTarget;
+            cachedAt = locked ? cachedLockedTargetAt : cachedUnlockedTargetAt;
+            now = SystemClock.elapsedRealtime();
+            configUpdatedAt = readConfigUpdatedAt();
+            if (cachedTarget != null
+                    && cachedConfigUpdatedAt == configUpdatedAt
+                    && now - cachedAt <= TARGET_RESOLVE_CACHE_MS) {
+                if (cachedTarget == TargetCamera.MISSING) {
+                    return null;
+                }
+                return cachedTarget;
+            }
+
+            TargetCamera resolvedTarget = resolveTargetCameraUncached(context, locked);
+            cacheTargetCamera(locked, resolvedTarget, now, configUpdatedAt);
+            return resolvedTarget;
+        }
+    }
+
+    private static void cacheTargetCamera(
+            boolean locked,
+            TargetCamera targetCamera,
+            long cachedAt,
+            long configUpdatedAt) {
+        TargetCamera cacheValue = targetCamera != null ? targetCamera : TargetCamera.MISSING;
+        if (locked) {
+            cachedLockedTarget = cacheValue;
+            cachedLockedTargetAt = cachedAt;
+        } else {
+            cachedUnlockedTarget = cacheValue;
+            cachedUnlockedTargetAt = cachedAt;
+        }
+        cachedConfigUpdatedAt = configUpdatedAt;
+        log("cached GCam target locked=" + locked
+                + " target=" + (targetCamera != null ? targetCamera.componentName() : "missing")
+                + " ttlMs=" + TARGET_RESOLVE_CACHE_MS);
+    }
+
+    private static TargetCamera resolveTargetCameraUncached(Context context, boolean locked) {
+        PackageManager packageManager = context.getPackageManager();
+        String preferredAction = locked ? ACTION_SECURE : ACTION_NORMAL;
+        String fallbackAction = locked ? ACTION_NORMAL : ACTION_SECURE;
+
+        TargetCamera configuredTarget = resolveConfiguredTargetCamera(packageManager, locked);
+        if (configuredTarget != null) {
+            return configuredTarget;
+        }
+
+        TargetCamera targetCamera = resolveCandidateTargetCamera(packageManager, preferredAction);
+        if (targetCamera != null) {
+            return targetCamera;
+        }
+        targetCamera = resolveCandidateTargetCamera(packageManager, fallbackAction);
+        if (targetCamera != null) {
+            return targetCamera;
+        }
+
+        targetCamera = resolveInstalledGCamHandler(packageManager, preferredAction);
+        if (targetCamera != null) {
+            return targetCamera;
+        }
+        return resolveInstalledGCamHandler(packageManager, fallbackAction);
+    }
+
+    private static TargetCamera resolveCandidateTargetCamera(
+            PackageManager packageManager,
+            String action) {
+        for (String packageName : GCamTargetRegistry.TARGET_PACKAGE_CANDIDATES) {
+            TargetCamera targetCamera = resolveActivityForPackage(packageManager, packageName, action);
+            if (targetCamera != null) {
+                return targetCamera;
+            }
+        }
+        return null;
+    }
+
+    private static TargetCamera resolveConfiguredTargetCamera(
+            PackageManager packageManager,
+            boolean locked) {
+        XSharedPreferences preferences = getModulePreferences();
+        if (preferences == null) {
+            return null;
+        }
+
+        String packageName =
+                preferences.getString(GCamTargetRegistry.PREF_TARGET_PACKAGE, null);
+        if (packageName == null || packageName.isEmpty()) {
+            return null;
+        }
+
+        String preferredAction = locked ? ACTION_SECURE : ACTION_NORMAL;
+        String fallbackAction = locked ? ACTION_NORMAL : ACTION_SECURE;
+
+        TargetCamera targetCamera = resolveActivityForPackage(
+                packageManager, packageName, preferredAction);
+        if (targetCamera != null) {
+            return targetCamera;
+        }
+
+        targetCamera = resolveActivityForPackage(
+                packageManager, packageName, fallbackAction);
+        if (targetCamera != null) {
+            return targetCamera;
+        }
+
+        log("configured GCam target unavailable package=" + packageName);
+        return null;
+    }
+
+    private static long readConfigUpdatedAt() {
+        XSharedPreferences preferences = getModulePreferences();
+        if (preferences == null) {
+            return 0L;
+        }
+        try {
+            return preferences.getLong(GCamTargetRegistry.PREF_UPDATED_AT, 0L);
+        } catch (Throwable t) {
+            log("failed to read module preferences timestamp: " + t);
+            return 0L;
+        }
+    }
+
+    private static XSharedPreferences getModulePreferences() {
+        try {
+            XSharedPreferences preferences = modulePreferences;
+            if (preferences == null) {
+                preferences = new XSharedPreferences(
+                        MODULE_PACKAGE, GCamTargetRegistry.PREFS_NAME);
+                modulePreferences = preferences;
+            } else if (preferences.hasFileChanged()) {
+                preferences.reload();
+                log("reloaded module preferences");
+            }
+            return preferences;
+        } catch (Throwable t) {
+            log("failed to open module preferences: " + t);
+            return null;
+        }
+    }
+
+    private static TargetCamera resolveActivityForPackage(
+            PackageManager packageManager,
+            String packageName,
+            String action) {
+        try {
+            Intent intent = new Intent(action);
+            intent.setPackage(packageName);
+            List<ResolveInfo> activities = packageManager.queryIntentActivities(intent, 0);
+            if (activities == null) {
+                return null;
+            }
+            for (ResolveInfo resolveInfo : activities) {
+                ActivityInfo activityInfo = resolveInfo != null ? resolveInfo.activityInfo : null;
+                if (activityInfo == null || activityInfo.name == null) {
+                    continue;
+                }
+                if (!packageName.equals(activityInfo.packageName)) {
+                    continue;
+                }
+                TargetCamera targetCamera =
+                        new TargetCamera(packageName, activityInfo.name, action);
+                log("resolved GCam target via intent action=" + action
+                        + " target=" + targetCamera.componentName());
+                return targetCamera;
+            }
+        } catch (Throwable t) {
+            log("target resolve failed package=" + packageName
+                    + " action=" + action + ": " + t);
+        }
+        return null;
+    }
+
+    private static TargetCamera resolveInstalledGCamHandler(
+            PackageManager packageManager,
+            String action) {
+        try {
+            List<ResolveInfo> activities =
+                    packageManager.queryIntentActivities(new Intent(action), 0);
+            if (activities == null) {
+                return null;
+            }
+            for (ResolveInfo resolveInfo : activities) {
+                ActivityInfo activityInfo = resolveInfo != null ? resolveInfo.activityInfo : null;
+                if (activityInfo == null
+                        || activityInfo.packageName == null
+                        || activityInfo.name == null) {
+                    continue;
+                }
+                if (GCamTargetRegistry.OPLUS_CAMERA_PACKAGE.equals(activityInfo.packageName)) {
+                    continue;
+                }
+                String label = loadActivityLabel(packageManager, activityInfo);
+                if (!GCamTargetRegistry.looksLikeGCamTarget(activityInfo.packageName, label)) {
+                    continue;
+                }
+                TargetCamera targetCamera =
+                        new TargetCamera(activityInfo.packageName, activityInfo.name, action);
+                log("resolved GCam target via installed handler action=" + action
+                        + " label=" + label
+                        + " target=" + targetCamera.componentName());
+                return targetCamera;
+            }
+        } catch (Throwable t) {
+            log("installed GCam handler resolve failed action=" + action + ": " + t);
+        }
+        return null;
+    }
+
+    private static String loadActivityLabel(
+            PackageManager packageManager,
+            ActivityInfo activityInfo) {
+        try {
+            CharSequence label = activityInfo.loadLabel(packageManager);
+            if (label != null) {
+                return label.toString();
+            }
+        } catch (Throwable ignored) {
+        }
+        try {
+            CharSequence label = activityInfo.applicationInfo.loadLabel(packageManager);
+            if (label != null) {
+                return label.toString();
+            }
+        } catch (Throwable ignored) {
+        }
+        return "";
     }
 
     private static boolean isKeyguardLocked(Context context) {
@@ -699,24 +908,6 @@ public final class BootstrapHook implements IXposedHookLoadPackage {
         return null;
     }
 
-    private static void enumerateClasses(ClassLoader classLoader, String[] classNames) {
-        for (String className : classNames) {
-            try {
-                Class<?> clazz = XposedHelpers.findClass(className, classLoader);
-                log("candidate class found: " + className);
-                for (Method method : clazz.getDeclaredMethods()) {
-                    if (!hasIntentParameter(method)
-                            && !method.getName().toLowerCase(Locale.US).contains("camera")) {
-                        continue;
-                    }
-                    log("  candidate method: " + method);
-                }
-            } catch (Throwable t) {
-                log("candidate class missing: " + className);
-            }
-        }
-    }
-
     private static void hookUnique(Method method, String label, XC_MethodHook hook) {
         String signature = method.getDeclaringClass().getName() + "#" + method.getName()
                 + Arrays.toString(method.getParameterTypes());
@@ -810,5 +1001,23 @@ public final class BootstrapHook implements IXposedHookLoadPackage {
         boolean shouldRedirect;
         boolean locked;
         Intent targetIntent;
+    }
+
+    private static final class TargetCamera {
+        static final TargetCamera MISSING = new TargetCamera("", "", "");
+
+        final String packageName;
+        final String activityName;
+        final String action;
+
+        TargetCamera(String packageName, String activityName, String action) {
+            this.packageName = packageName;
+            this.activityName = activityName;
+            this.action = action;
+        }
+
+        String componentName() {
+            return packageName + "/" + activityName;
+        }
     }
 }

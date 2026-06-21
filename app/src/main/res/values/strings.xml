@@ -1,5 +1,5 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
-    <string name="app_name">OOS16 GCam Redirect</string>
-    <string name="xposed_description">Redirect OnePlus double power camera launch to a configured secure GCam activity.</string>
+    <string name="app_name">GCam Power Tap</string>
+    <string name="xposed_description">Redirect double-power camera launch to an installed GCam activity.</string>
 </resources>
